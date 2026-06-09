@@ -1,30 +1,44 @@
 import { NextResponse } from "next/server";
-import { getStripe } from "@/lib/stripe";
+import { getUropay } from "@/lib/uropay";
 
 export async function POST(req: Request) {
   try {
-    const stripe = getStripe();
-    const { customerId, returnUrl } = await req.json();
+    const uropay = getUropay();
+    const { customerId } = await req.json();
 
     if (!customerId) {
       return NextResponse.json(
-        { error: "Missing customerId" },
+        { error: "Missing order ID" },
         { status: 400 }
       );
     }
 
-    const session = await stripe.billingPortal.sessions.create({
-      customer: customerId,
-      return_url: returnUrl || `${req.headers.get("origin")}/settings`,
-    });
+    const { orderStatus } = await uropay.getOrderStatus(customerId);
 
-    return NextResponse.json({ url: session.url });
+    const isActive = orderStatus === "COMPLETED";
+    const isPending = [
+      "CREATED",
+      "UTR_SUBMITTED",
+      "REVIEW_REQUIRED",
+      "UPDATED",
+    ].includes(orderStatus);
+
+    return NextResponse.json({
+      hasSubscription: isActive,
+      status: isActive ? "active" : isPending ? "pending" : "inactive",
+      orderStatus,
+      message: isActive
+        ? "Your Pro Plan subscription is active."
+        : isPending
+          ? "Payment is being processed."
+          : "No active subscription found.",
+    });
   } catch (error) {
-    console.error("Stripe portal error:", error);
-    const message = error instanceof Error ? error.message : "Failed to create portal session";
-    return NextResponse.json(
-      { error: message },
-      { status: 500 }
-    );
+    console.error("UroPay portal error:", error);
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Failed to fetch subscription details";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

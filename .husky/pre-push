@@ -1,0 +1,36 @@
+echo "🏃 Running Playwright tests before push..."
+
+# Kill any existing server on port 3000
+lsof -ti:3000 2>/dev/null | xargs kill -9 2>/dev/null || true
+
+# Build — abort on failure
+./node_modules/.bin/next build 2>&1 || { echo "❌ Build failed. Push aborted."; exit 1; }
+
+# Start the server
+./node_modules/.bin/next start &
+SERVER_PID=$!
+
+# Wait for server (up to 60s)
+echo "⏳ Waiting for server..."
+for _ in $(seq 1 60); do
+  if curl -s -o /dev/null http://localhost:3000 2>/dev/null; then
+    echo "✅ Server ready!"
+    break
+  fi
+  sleep 1
+done
+
+# Run Playwright tests
+echo "🧪 Running full test suite..."
+./node_modules/.bin/playwright test --reporter=list --timeout=30000
+TEST_EXIT=$?
+
+# Kill the server
+kill $SERVER_PID 2>/dev/null
+
+if [ $TEST_EXIT -ne 0 ]; then
+  echo "❌ Tests failed. Push aborted. Fix the failures above and try again."
+  exit 1
+fi
+
+echo "✅ All tests passed! Push allowed."

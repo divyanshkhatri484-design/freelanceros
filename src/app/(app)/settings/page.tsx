@@ -3,6 +3,51 @@
 import { useState } from "react";
 import { useToast } from "@/context/ToastContext";
 
+const SUBSCRIPTION_KEY = "uropaySubscription";
+
+interface Subscription {
+  orderId: string;
+  activatedAt: number;
+  expiresAt: number;
+  status: "active" | "pending" | "expired";
+}
+
+function loadSubscription(): Subscription | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(SUBSCRIPTION_KEY);
+    if (!raw) return null;
+    const sub = JSON.parse(raw) as Subscription;
+    // Auto-expire if past expiry
+    if (sub.status === "active" && Date.now() > sub.expiresAt) {
+      sub.status = "expired";
+      localStorage.setItem(SUBSCRIPTION_KEY, JSON.stringify(sub));
+    }
+    return sub;
+  } catch {
+    return null;
+  }
+}
+
+function saveSubscription(sub: Subscription) {
+  localStorage.setItem(SUBSCRIPTION_KEY, JSON.stringify(sub));
+}
+
+type BillingStep =
+  | { step: "idle" }
+  | { step: "loading" }
+  | {
+      step: "payment_pending";
+      orderId: string;
+      qrCode: string;
+      upiString: string;
+      amount: string;
+      merchantOrderId: string;
+    }
+  | { step: "verifying"; orderId: string }
+  | { step: "active"; orderId: string; expiresAt: number }
+  | { step: "error"; message: string };
+
 const sections = [
   { id: "profile", label: "Profile", icon: "👤" },
   { id: "notifications", label: "Notifications", icon: "🔔" },
@@ -19,6 +64,8 @@ export default function SettingsPage() {
     weeklySummary: false,
   });
   const [compactView, setCompactView] = useState(false);
+  const [billingState, setBillingState] = useState<BillingStep>({ step: "idle" });
+  const [utrInput, setUtrInput] = useState("");
 
   const toggleNotification = (key: keyof typeof notifications) => {
     setNotifications((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -170,73 +217,15 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          {/* Pro Plan upsell */}
-          <div className="rounded-xl border border-gray-200 bg-white p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-semibold text-gray-900">Pro Plan</p>
-                <p className="text-xs text-gray-500">$29/month · AI insights, priority support, unlimited clients & projects</p>
-              </div>
-              <button
-                onClick={async () => {
-                  try {
-                    addToast("Opening checkout...", "info");
-                    const res = await fetch("/api/create-checkout-session", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        priceId: "price_pro",
-                      }),
-                    });
-                    const data = await res.json();
-                    if (data.url) {
-                      window.location.href = data.url;
-                    } else {
-                      addToast("Stripe is not configured yet. Add your API keys in .env.local", "error");
-                    }
-                  } catch {
-                    addToast("Stripe is not configured yet. Add your API keys in .env.local", "error");
-                  }
-                }}
-                className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-primary-dark"
-              >
-                Upgrade
-              </button>
-            </div>
-          </div>
+          {/* Pro Plan */}
+          <ProPlanCard
+            billingState={billingState}
+            setBillingState={setBillingState}
+            addToast={addToast}
+          />
 
-          {/* Billing Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-gray-100 pt-5">
-            <div>
-              <label className="block text-sm font-medium text-gray-700">Payment Method</label>
-              <p className="mt-1 text-sm text-gray-500">Manage your payment methods and billing history in the Stripe Customer Portal</p>
-            </div>
-            <div className="flex gap-3">
-              <button
-                onClick={async () => {
-                  try {
-                    addToast("Opening billing portal...", "info");
-                    const res = await fetch("/api/create-portal-session", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ customerId: localStorage.getItem("stripeCustomerId") }),
-                    });
-                    const data = await res.json();
-                    if (data.url) {
-                      window.location.href = data.url;
-                    } else {
-                      addToast("Sign up for a plan first to access the billing portal", "info");
-                    }
-                  } catch {
-                    addToast("Stripe is not configured yet. Add your API keys in .env.local", "error");
-                  }
-                }}
-                className="rounded-lg bg-white px-4 py-2 text-sm font-medium text-gray-700 ring-1 ring-inset ring-gray-300 transition-colors hover:bg-gray-50"
-              >
-                Manage Billing
-              </button>
-            </div>
-          </div>
+          {/* Subscription Status */}
+          <SubscriptionStatusCard addToast={addToast} />
         </div>
       </section>
 
@@ -291,6 +280,386 @@ export default function SettingsPage() {
           </div>
         </div>
       </section>
+    </div>
+  );
+}
+
+function ProPlanCard({
+  billingState,
+  setBillingState,
+  addToast,
+}: {
+  billingState: BillingStep;
+  setBillingState: (state: BillingStep) => void;
+  addToast: (message: string, type: "success" | "error" | "info") => void;
+}) {
+  const [utrInput, setUtrInput] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  const handleUpgrade = async () => {
+    setBillingState({ step: "loading" });
+    try {
+      const res = await fetch("/api/create-checkout-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ priceId: "price_pro" }),
+      });
+      const data = await res.json();
+      if (data.qrCode) {
+        setBillingState({
+          step: "payment_pending",
+          orderId: data.orderId,
+          qrCode: data.qrCode,
+          upiString: data.upiString,
+          amount: data.amount,
+          merchantOrderId: data.merchantOrderId,
+        });
+      } else {
+        setBillingState({
+          step: "error",
+          message: data.error || "Failed to generate payment. Check API keys.",
+        });
+      }
+    } catch {
+      setBillingState({
+        step: "error",
+        message: "UroPay is not configured yet. Add your API keys in .env.local",
+      });
+    }
+  };
+
+  const handleVerifyPayment = async () => {
+    if (!utrInput.trim()) {
+      addToast("Please enter the UPI Reference Number (UTR) from your payment", "info");
+      return;
+    }
+    if (billingState.step !== "payment_pending") return;
+    setBillingState({ step: "verifying", orderId: billingState.orderId });
+    try {
+      const res = await fetch("/api/verify-payment", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          orderId: billingState.orderId,
+          referenceNumber: utrInput.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (data.verified) {
+        // Mark subscription active for 30 days
+        const now = Date.now();
+        const expiresAt = now + 30 * 24 * 60 * 60 * 1000;
+        saveSubscription({
+          orderId: billingState.orderId,
+          activatedAt: now,
+          expiresAt,
+          status: "active",
+        });
+        setBillingState({ step: "active", orderId: billingState.orderId, expiresAt });
+        addToast("Payment submitted! Subscription activated for 30 days.", "success");
+      } else {
+        addToast(data.error || "Verification failed", "error");
+      }
+    } catch (error) {
+      const msg =
+        error instanceof Error
+          ? error.message
+          : "Failed to verify payment. Please contact support.";
+      setBillingState({ step: "error", message: msg });
+    }
+  };
+
+  const copyToClipboard = (text: string) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  };
+
+  // Render based on state
+  if (billingState.step === "active") {
+    return (
+      <div className="rounded-xl border border-green-200 bg-green-50 p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="text-sm font-semibold text-gray-900">Pro Plan</p>
+            <p className="text-xs text-gray-500">
+              Active until{" "}
+              {new Date(billingState.expiresAt).toLocaleDateString("en-IN", {
+                day: "numeric",
+                month: "long",
+                year: "numeric",
+              })}
+            </p>
+          </div>
+          <span className="rounded-full bg-green-100 px-3 py-1 text-xs font-medium text-green-700 ring-1 ring-inset ring-green-600/20">
+            Active
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (billingState.step === "payment_pending") {
+    return (
+      <div className="rounded-xl border border-gray-200 bg-white p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="text-sm font-semibold text-gray-900">Complete Payment</p>
+            <p className="text-xs text-gray-500">
+              Pay ₹{billingState.amount} via any UPI app
+            </p>
+          </div>
+          <button
+            onClick={() => {
+              setBillingState({ step: "idle" });
+              setUtrInput("");
+            }}
+            className="text-xs text-gray-400 hover:text-gray-600 transition-colors"
+          >
+            Cancel
+          </button>
+        </div>
+
+        {/* QR Code */}
+        <div className="flex justify-center">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={billingState.qrCode}
+            alt="UPI QR Code"
+            className="h-48 w-48 rounded-lg border border-gray-200"
+          />
+        </div>
+
+        {/* UPI ID */}
+        <div className="rounded-lg bg-gray-50 p-3 text-center">
+          <p className="text-xs text-gray-500 mb-1">Or pay to this UPI ID:</p>
+          <div className="flex items-center justify-center gap-2">
+            <code className="text-sm font-mono text-gray-900 break-all">
+              {billingState.upiString.split("?pa=")[1]?.split("&")[0] || billingState.upiString}
+            </code>
+            <button
+              onClick={() =>
+                copyToClipboard(
+                  billingState.upiString.split("?pa=")[1]?.split("&")[0] ||
+                    billingState.upiString
+                )
+              }
+              className="text-xs text-primary hover:text-primary-dark transition-colors"
+            >
+              {copied ? "Copied!" : "Copy"}
+            </button>
+          </div>
+        </div>
+
+        <div className="border-t border-gray-100 pt-4 space-y-3">
+          <p className="text-sm font-medium text-gray-700">
+            After paying, enter the UPI Reference Number (UTR) here:
+          </p>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={utrInput}
+              onChange={(e) => setUtrInput(e.target.value)}
+              placeholder="e.g., 280836361135"
+              className="flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+            <button
+              onClick={handleVerifyPayment}
+              className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-primary-dark"
+            >
+              Verify
+            </button>
+          </div>
+          <p className="text-xs text-gray-400">
+            The UTR is a 12-digit reference number shown in your UPI app after
+            successful payment.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (billingState.step === "verifying") {
+    return (
+      <div className="rounded-xl border border-gray-200 bg-white p-5">
+        <div className="flex items-center justify-center gap-3 py-4">
+          <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+          <p className="text-sm text-gray-600">Verifying your payment...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (billingState.step === "error") {
+    return (
+      <div className="rounded-xl border border-red-200 bg-red-50 p-5">
+        <div className="flex items-start justify-between">
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-red-800">Pro Plan</p>
+            <p className="text-xs text-red-600">{billingState.message}</p>
+          </div>
+          <button
+            onClick={() => {
+              setBillingState({ step: "idle" });
+              setUtrInput("");
+            }}
+            className="rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-red-700 ring-1 ring-inset ring-red-300 transition-colors hover:bg-red-50"
+          >
+            Try Again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Idle or Loading state
+  return (
+    <div className="rounded-xl border border-gray-200 bg-white p-5">
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="text-sm font-semibold text-gray-900">Pro Plan</p>
+          <p className="text-xs text-gray-500">
+            ₹2,500/month · AI insights, priority support, unlimited clients &
+            projects
+          </p>
+        </div>
+        <button
+          onClick={handleUpgrade}
+          disabled={billingState.step === "loading"}
+          className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-primary-dark disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+        >
+          {billingState.step === "loading" ? (
+            <>
+              <div className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+              Generating...
+            </>
+          ) : (
+            "Upgrade"
+          )}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SubscriptionStatusCard({
+  addToast,
+}: {
+  addToast: (message: string, type: "success" | "error" | "info") => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [status, setStatus] = useState<{
+    orderStatus: string;
+    subscriptionStatus: string;
+  } | null>(null);
+
+  const sub = loadSubscription();
+
+  const handleCheckStatus = async () => {
+    if (!sub) {
+      addToast("No subscription found. Upgrade to Pro first.", "info");
+      return;
+    }
+    setChecking(true);
+    try {
+      const res = await fetch("/api/create-portal-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customerId: sub.orderId }),
+      });
+      const data = await res.json();
+      setStatus({
+        orderStatus: data.orderStatus,
+        subscriptionStatus: data.status,
+      });
+      addToast(
+        data.message || "Subscription status checked",
+        data.hasSubscription ? "success" : "info"
+      );
+    } catch {
+      addToast("Failed to check subscription status", "error");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <div className="border-t border-gray-100 pt-5">
+      <button
+        onClick={() => setExpanded(!expanded)}
+        className="flex items-center gap-2 text-sm font-medium text-gray-700 hover:text-gray-900 transition-colors"
+      >
+        <span className={expanded ? "rotate-90" : ""}>&#9654;</span>
+        Subscription Details
+      </button>
+
+      {expanded && (
+        <div className="mt-4 space-y-4">
+          {sub ? (
+            <div className="rounded-lg bg-gray-50 p-4 space-y-2">
+              <div className="flex justify-between text-sm">
+                <span className="text-gray-500">Order ID</span>
+                <span className="text-gray-900 font-mono text-xs">
+                  {sub.orderId.slice(0, 20)}...
+                </span>
+              </div>
+              <div className="flex justify-between text-sm">
+                <span className="text-gray-500">Status</span>
+                <span
+                  className={`font-medium ${
+                    sub.status === "active"
+                      ? "text-green-600"
+                      : sub.status === "expired"
+                        ? "text-red-600"
+                        : "text-yellow-600"
+                  }`}
+                >
+                  {sub.status.charAt(0).toUpperCase() + sub.status.slice(1)}
+                </span>
+              </div>
+              {sub.status === "active" && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-gray-500">Expires</span>
+                  <span className="text-gray-900">
+                    {new Date(sub.expiresAt).toLocaleDateString("en-IN", {
+                      day: "numeric",
+                      month: "long",
+                      year: "numeric",
+                    })}
+                  </span>
+                </div>
+              )}
+              <button
+                onClick={handleCheckStatus}
+                disabled={checking}
+                className="w-full mt-2 rounded-lg bg-white px-3 py-2 text-xs font-medium text-gray-700 ring-1 ring-inset ring-gray-300 transition-colors hover:bg-gray-100 disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {checking ? (
+                  <>
+                    <div className="h-3 w-3 animate-spin rounded-full border-2 border-gray-500 border-t-transparent" />
+                    Checking...
+                  </>
+                ) : (
+                  "Refresh Status"
+                )}
+              </button>
+              {status && (
+                <div className="text-xs text-gray-500 pt-1">
+                  UroPay: {status.orderStatus} · Sub: {status.subscriptionStatus}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-lg bg-gray-50 p-4 text-center">
+              <p className="text-sm text-gray-500">
+                No subscription yet. Upgrade to Pro to get started.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

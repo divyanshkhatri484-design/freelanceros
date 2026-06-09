@@ -1,38 +1,52 @@
 import { NextResponse } from "next/server";
-import { getStripe } from "@/lib/stripe";
+import { getUropay } from "@/lib/uropay";
 
 export async function POST(req: Request) {
   try {
-    const stripe = getStripe();
-    const { priceId, successUrl, cancelUrl } = await req.json();
+    const uropay = getUropay();
+    const { priceId } = await req.json();
 
     if (!priceId) {
       return NextResponse.json(
-        { error: "Missing priceId" },
+        { error: "Missing plan ID" },
         { status: 400 }
       );
     }
 
-    const session = await stripe.checkout.sessions.create({
-      mode: "subscription",
-      payment_method_types: ["card"],
-      line_items: [
-        {
-          price: priceId,
-          quantity: 1,
-        },
-      ],
-      success_url: successUrl || `${req.headers.get("origin")}/settings?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: cancelUrl || `${req.headers.get("origin")}/settings`,
+    // Generate a unique merchant order ID for this payment
+    const merchantOrderId = `pro-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
+    // ₹2500 (~$29/month) in paise as required by UroPay API
+    const amount = 250000;
+
+    const order = await uropay.generateOrder({
+      amount,
+      merchantOrderId,
+      customerName: "FreelancerOS User",
+      customerEmail: "user@example.com",
+      transactionNote: `Pro Plan - FreelancerOS (${merchantOrderId})`,
+      notes: {
+        plan: "pro",
+        source: "freelanceros",
+        merchantOrderId,
+      },
     });
 
-    return NextResponse.json({ url: session.url });
+    return NextResponse.json({
+      orderId: order.uroPayOrderId,
+      qrCode: order.qrCode,
+      upiString: order.upiString,
+      amount: order.amountInRupees,
+      merchantOrderId,
+    });
   } catch (error) {
-    console.error("Stripe checkout error:", error);
-    const message = error instanceof Error ? error.message : "Failed to create checkout session";
-    return NextResponse.json(
-      { error: message },
-      { status: 500 }
-    );
+    console.error("UroPay checkout error:", error);
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Failed to create checkout session";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
